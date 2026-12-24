@@ -20,6 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: macos-15, zip: LAN-Manager-mac-apple.zip }
@@ -36,33 +37,42 @@ jobs:
           diff <(grep designated new.txt) <(grep designated old.txt)
       - name: Connect to a shared folder
         run: |
-          set -x
-          sudo sysadminctl -addUser smbtest -password 'Test-1234' 2>&1 | tail -1
-          sudo pwpolicy -u smbtest -sethashtypes SMB-NT on && sudo dscl . -passwd /Users/smbtest 'Test-1234'
-          mkdir -p /tmp/share/inside && chmod -R 777 /tmp/share && sudo sharing -a /tmp/share -S testshare
-          sudo launchctl enable system/com.apple.smbd
-          sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.smbd.plist || true
+          # Samba rather than the built-in server: macOS refuses to mount a share from itself.
+          brew install --quiet samba >/dev/null 2>&1
+          sudo launchctl bootout system/com.apple.smbd 2>/dev/null || true
+          mkdir -p "/tmp/share/My Files/inside"
+          conf=/tmp/smb.conf
+          printf '[global]\nserver role = standalone\nmap to guest = never\nlog file = /tmp/smb.log\n[My Share]\npath = /tmp/share\nread only = no\nvalid users = runner\n' > $conf
+          sbin="$(brew --prefix samba)/sbin"; bin="$(brew --prefix samba)/bin"
+          printf 'Test-1234\nTest-1234\n' | sudo "$bin/smbpasswd" -c $conf -s -a runner
+          sudo "$sbin/samba-dot-org-smbd" -s $conf -D
           for i in $(seq 20); do nc -z 127.0.0.1 445 && break; sleep 0.5; done
           app="new/LAN Manager.app/Contents/MacOS/LanManager"
-          echo 'wrong' | "$app" check 127.0.0.1 testshare smbtest && exit 1
-          echo 'Test-1234' | "$app" check 127.0.0.1 testshare smbtest | tee check.txt || true
-          grep -q 'sign in: Ok' check.txt && grep -q 'shares:.*testshare' check.txt
+          if echo 'wrong' | "$app" check 127.0.0.1 'My Share' runner; then exit 1; fi
+          echo 'Test-1234' | "$app" check 127.0.0.1 'My Share' runner | tee check.txt || true
+          mount | grep smbfs || true
+          grep 'sign in: Ok' check.txt; grep 'shares:.*My Share' check.txt; grep 'entries: 1' check.txt
       - name: Install itself, then upgrade from the old version
         run: |
-          xattr -w com.apple.quarantine '0081;0;test;' "old/LAN Manager.app" || true
-          "old/LAN Manager.app/Contents/MacOS/LanManager" & 
-          for i in $(seq 40); do test -d "/Applications/LAN Manager.app" && pgrep -f '^/Applications/LAN Manager' && break; sleep 0.5; done
           app="/Applications/LAN Manager.app/Contents/MacOS/LanManager"
-          pkill -f '/Applications/LAN Manager' || true
-          "$app" version; "$app" update; "$app" version | tee version.txt
-          test "v$(cat version.txt)" = "$NEW"
+          running() { pgrep -f "^$app" >/dev/null; }
+          open "old/LAN Manager.app"
+          for i in $(seq 40); do running && break; sleep 0.5; done
+          running; "$app" version; test "v$("$app" version)" = "$OLD"
+          sleep 5; pkill -f "^$app"; sleep 1
+          test -z "$(pgrep -f 'old/LAN Manager.app')"
+          "$app" update
+          for i in $(seq 60); do test "v$("$app" version)" = "$NEW" && running && break; sleep 0.5; done
+          test "v$("$app" version)" = "$NEW"; running
           codesign --verify --deep --strict "/Applications/LAN Manager.app"
           "$app" update | grep 'up to date'
-      - name: Window
+      - name: Window and menu bar icon
         run: |
-          open "/Applications/LAN Manager.app"; sleep 8
-          pgrep -fl '/Applications/LAN Manager'
-          screencapture -x window.png || true
+          app="/Applications/LAN Manager.app/Contents/MacOS/LanManager"
+          sleep 6; screencapture -x window.png || true
+          open -n "/Applications/LAN Manager.app"; sleep 4
+          test "$(pgrep -f "^$app" | wc -l | tr -d ' ')" = 1
+          sleep 8; test ! -e "/Applications/.LAN Manager.old"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "window-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
@@ -77,9 +87,15 @@ jobs:
           Start-Process old\LanManager.exe
           $app = "$env:LOCALAPPDATA\Programs\LanManager\LanManager.exe"
           foreach ($i in 1..60) { if (Get-Process LanManager -ErrorAction Ignore | Where-Object Path -eq $app) { break }; Start-Sleep -Milliseconds 500 }
-          # Left running on purpose: the button in the window updates a running program too.
-          & $app version | Out-Host
+          if ("v" + (& $app version | Out-String).Trim() -ne $env:OLD) { throw 'Old version did not install itself' }
+          Start-Sleep 5; Get-Process LanManager -ErrorAction Ignore | Stop-Process; Start-Sleep 1
           & $app update | Out-Host
-          $version = (& $app version | Out-String).Trim()
+          foreach ($i in 1..60) {
+            $version = (& $app version | Out-String).Trim()
+            if ("v$version" -eq $env:NEW -and (Get-Process LanManager -ErrorAction Ignore | Where-Object Path -eq $app)) { break }
+            Start-Sleep -Milliseconds 500
+          }
           if ("v$version" -ne $env:NEW) { throw "Expected $env:NEW, got $version" }
           if ((& $app update | Out-String).Trim() -ne 'up to date') { throw 'Offered the same version again' }
+          Start-Process $app; Start-Sleep 5
+          if (@(Get-Process LanManager).Count -ne 1) { throw 'Expected exactly one running copy' }
