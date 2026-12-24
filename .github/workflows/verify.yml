@@ -39,6 +39,8 @@ jobs:
         run: |
           app="/Applications/LAN Manager.app/Contents/MacOS/LanManager"
           running() { pgrep -f "^$app" >/dev/null; }
+          settings="$HOME/Library/Application Support/LanManager"; mkdir -p "$settings"
+          echo '{"Devices":[{"Name":"Example","Ips":[],"Macs":[],"Folders":[{"Label":"Files","Path":"Share"}]}]}' > "$settings/config.json"
           open "old/LAN Manager.app"
           for i in $(seq 40); do running && break; sleep 0.5; done
           running; "$app" version; test "v$("$app" version)" = "$OLD"
@@ -55,7 +57,9 @@ jobs:
           sleep 6; screencapture -x window.png || true
           open -n "/Applications/LAN Manager.app"; sleep 4
           test "$(pgrep -f "^$app" | wc -l | tr -d ' ')" = 1
-          sleep 8; test ! -e "/Applications/.LAN Manager.old"
+          # Long enough for the next automatic refresh.
+          sleep 30; test "$(pgrep -f "^$app" | wc -l | tr -d ' ')" = 1
+          test ! -e "/Applications/.LAN Manager.old"; grep Example "$HOME/Library/Application Support/LanManager/config.json"
       - name: Details on failure
         if: failure()
         run: |
@@ -69,7 +73,7 @@ jobs:
         with: { name: "window-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
   mac-share:
     # Apple silicon only: Homebrew has no ready-made Samba for Intel and would spend the whole job compiling it.
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 8
     steps:
       - name: Prepare a file server
