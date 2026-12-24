@@ -1,0 +1,85 @@
+# Installs a prerelease on real machines and upgrades to it from an older version.
+# Both platforms must pass before release.ps1 offers it to users.
+name: verify
+run-name: verify ${{ inputs.new }}
+on:
+  workflow_dispatch:
+    inputs:
+      new: { description: Release under test, required: true }
+      old: { description: Release to upgrade from, required: true }
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  NEW: ${{ inputs.new }}
+  OLD: ${{ inputs.old }}
+  LANMANAGER_FEED: https://github.com/${{ github.repository }}/releases/download/${{ inputs.new }}/update.json
+jobs:
+  mac:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - { os: macos-15, zip: LAN-Manager-mac-apple.zip }
+          - { os: macos-15-intel, zip: LAN-Manager-mac-intel.zip }
+    steps:
+      - name: Download
+        run: |
+          gh release download "$NEW" -p '${{ matrix.zip }}' -D new & gh release download "$OLD" -p '${{ matrix.zip }}' -D old; wait
+          ditto -x -k new/*.zip new && ditto -x -k old/*.zip old
+      - name: Signature
+        run: |
+          codesign --verify --deep --strict -vv "new/LAN Manager.app"
+          codesign -d -r- "new/LAN Manager.app" 2>&1 | tee new.txt; codesign -d -r- "old/LAN Manager.app" > old.txt 2>&1
+          diff <(grep designated new.txt) <(grep designated old.txt)
+      - name: Connect to a shared folder
+        run: |
+          set -x
+          sudo sysadminctl -addUser smbtest -password 'Test-1234' 2>&1 | tail -1
+          sudo pwpolicy -u smbtest -sethashtypes SMB-NT on && sudo dscl . -passwd /Users/smbtest 'Test-1234'
+          mkdir -p /tmp/share/inside && chmod -R 777 /tmp/share && sudo sharing -a /tmp/share -S testshare
+          sudo launchctl enable system/com.apple.smbd
+          sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.smbd.plist || true
+          for i in $(seq 20); do nc -z 127.0.0.1 445 && break; sleep 0.5; done
+          app="new/LAN Manager.app/Contents/MacOS/LanManager"
+          echo 'wrong' | "$app" check 127.0.0.1 testshare smbtest && exit 1
+          echo 'Test-1234' | "$app" check 127.0.0.1 testshare smbtest | tee check.txt || true
+          grep -q 'sign in: Ok' check.txt && grep -q 'shares:.*testshare' check.txt
+      - name: Install itself, then upgrade from the old version
+        run: |
+          xattr -w com.apple.quarantine '0081;0;test;' "old/LAN Manager.app" || true
+          "old/LAN Manager.app/Contents/MacOS/LanManager" & 
+          for i in $(seq 40); do test -d "/Applications/LAN Manager.app" && pgrep -f '^/Applications/LAN Manager' && break; sleep 0.5; done
+          app="/Applications/LAN Manager.app/Contents/MacOS/LanManager"
+          pkill -f '/Applications/LAN Manager' || true
+          "$app" version; "$app" update; "$app" version | tee version.txt
+          test "v$(cat version.txt)" = "$NEW"
+          codesign --verify --deep --strict "/Applications/LAN Manager.app"
+          "$app" update | grep 'up to date'
+      - name: Window
+        run: |
+          open "/Applications/LAN Manager.app"; sleep 8
+          pgrep -fl '/Applications/LAN Manager'
+          screencapture -x window.png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "window-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - name: Install itself, then upgrade from the old version
+        run: |
+          gh release download $env:OLD -p LanManager.exe -D old
+          Start-Process old\LanManager.exe
+          $app = "$env:LOCALAPPDATA\Programs\LanManager\LanManager.exe"
+          foreach ($i in 1..60) { if (Get-Process LanManager -ErrorAction Ignore | Where-Object Path -eq $app) { break }; Start-Sleep -Milliseconds 500 }
+          # Left running on purpose: the button in the window updates a running program too.
+          & $app version | Out-Host
+          & $app update | Out-Host
+          $version = (& $app version | Out-String).Trim()
+          if ("v$version" -ne $env:NEW) { throw "Expected $env:NEW, got $version" }
+          if ((& $app update | Out-String).Trim() -ne 'up to date') { throw 'Offered the same version again' }
