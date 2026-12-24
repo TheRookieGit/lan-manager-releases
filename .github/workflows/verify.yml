@@ -35,23 +35,6 @@ jobs:
           codesign --verify --deep --strict -vv "new/LAN Manager.app"
           codesign -d -r- "new/LAN Manager.app" 2>&1 | tee new.txt; codesign -d -r- "old/LAN Manager.app" > old.txt 2>&1
           diff <(grep designated new.txt) <(grep designated old.txt)
-      - name: Connect to a shared folder
-        run: |
-          # Samba rather than the built-in server: macOS refuses to mount a share from itself.
-          brew install --quiet samba >/dev/null 2>&1
-          sudo launchctl bootout system/com.apple.smbd 2>/dev/null || true
-          mkdir -p "/tmp/share/My Files/inside"
-          conf=/tmp/smb.conf
-          printf '[global]\nserver role = standalone\nmap to guest = never\nlog file = /tmp/smb.log\n[My Share]\npath = /tmp/share\nread only = no\nvalid users = runner\n' > $conf
-          sbin="$(brew --prefix samba)/sbin"; bin="$(brew --prefix samba)/bin"
-          printf 'Test-1234\nTest-1234\n' | sudo "$bin/smbpasswd" -c $conf -s -a runner
-          sudo "$sbin/samba-dot-org-smbd" -s $conf -D
-          for i in $(seq 20); do nc -z 127.0.0.1 445 && break; sleep 0.5; done
-          app="new/LAN Manager.app/Contents/MacOS/LanManager"
-          if echo 'wrong' | "$app" check 127.0.0.1 'My Share' runner; then exit 1; fi
-          echo 'Test-1234' | "$app" check 127.0.0.1 'My Share' runner | tee check.txt || true
-          mount | grep smbfs || true
-          grep 'sign in: Ok' check.txt; grep 'shares:.*My Share' check.txt; grep 'entries: 1' check.txt
       - name: Install itself, then upgrade from the old version
         run: |
           app="/Applications/LAN Manager.app/Contents/MacOS/LanManager"
@@ -76,6 +59,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "window-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
+  mac-share:
+    # Apple silicon only: Homebrew has no ready-made Samba for Intel and would spend the whole job compiling it.
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Prepare a file server
+        run: |
+          gh release download "$NEW" -p LAN-Manager-mac-apple.zip -D new & 
+          # Samba rather than the built-in server: macOS refuses to mount a share from itself.
+          brew install --quiet samba; wait
+          ditto -x -k new/*.zip new
+          sudo launchctl bootout system/com.apple.smbd 2>/dev/null || true
+          mkdir -p "/tmp/share/My Files/inside"; sudo mkdir -p /tmp/samba
+          cat > /tmp/smb.conf <<'CONF'
+          [global]
+          server role = standalone
+          map to guest = never
+          private dir = /tmp/samba
+          state directory = /tmp/samba
+          cache directory = /tmp/samba
+          lock directory = /tmp/samba
+          pid directory = /tmp/samba
+          ncalrpc dir = /tmp/samba/ncalrpc
+          log file = /tmp/samba/smb.log
+          [My Share]
+          path = /tmp/share
+          read only = no
+          valid users = runner
+          CONF
+          printf 'Test-1234\nTest-1234\n' | sudo "$(brew --prefix samba)/bin/smbpasswd" -c /tmp/smb.conf -s -a runner
+          sudo "$(brew --prefix samba)/sbin/samba-dot-org-smbd" -s /tmp/smb.conf -D
+          for i in $(seq 20); do nc -z 127.0.0.1 445 && break; sleep 0.5; done; nc -z 127.0.0.1 445
+      - name: Connect to a shared folder
+        run: |
+          app="new/LAN Manager.app/Contents/MacOS/LanManager"
+          if echo 'wrong' | "$app" check 127.0.0.1 'My Share' runner; then exit 1; fi
+          echo 'Test-1234' | "$app" check 127.0.0.1 'My Share' runner | tee check.txt || true
+          mount | grep smbfs || true
+          grep 'sign in: Ok' check.txt; grep 'shares:.*My Share' check.txt; grep 'entries: 1' check.txt
+      - name: Details on failure
+        if: failure()
+        run: |
+          mkdir -p /tmp/m; mount_smbfs '//runner:Test-1234@127.0.0.1/My%20Share' /tmp/m || true
+          mount | grep smbfs || true
+          sudo tail -40 /tmp/samba/smb.log || true
   windows:
     runs-on: windows-latest
     timeout-minutes: 15
