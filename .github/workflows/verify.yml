@@ -60,6 +60,25 @@ jobs:
           # Long enough for the next automatic refresh.
           sleep 30; test "$(pgrep -f "^$app" | wc -l | tr -d ' ')" = 1
           test ! -e "/Applications/.LAN Manager.old"; grep Example "$HOME/Library/Application Support/LanManager/config.json"
+      - name: Start at sign-in
+        run: |
+          app="/Applications/LAN Manager.app/Contents/MacOS/LanManager"
+          agent="$HOME/Library/LaunchAgents/io.github.therookiegit.lanmanager.plist"
+          count() { pgrep -f "^$app" | wc -l | tr -d ' '; }
+          plutil -lint "$agent"
+          pkill -f "^$app"; sleep 1; test "$(count)" = 0
+          # Loading the agent is what macOS does at sign-in.
+          launchctl bootstrap "gui/$(id -u)" "$agent"
+          for i in $(seq 40); do test "$(count)" = 1 && break; sleep 0.5; done
+          sleep 5; test "$(count)" = 1; pgrep -fl "^$app" | grep background
+          screencapture -x background.png || true
+          # Two starts at the same moment must still leave one copy.
+          pkill -f "^$app"; sleep 1
+          open -n "/Applications/LAN Manager.app" & open -n -g "/Applications/LAN Manager.app" --args background; wait
+          sleep 8; test "$(count)" = 1
+          # The choice to switch it off survives a restart of the app.
+          rm "$agent"; pkill -f "^$app"; sleep 1; open -n "/Applications/LAN Manager.app"; sleep 6
+          test "$(count)" = 1; test ! -e "$agent"
       - name: Details on failure
         if: failure()
         run: |
@@ -70,7 +89,7 @@ jobs:
           for f in $(ls -t ~/Library/Logs/DiagnosticReports/LanManager* 2>/dev/null | head -1); do head -c 6000 "$f"; done
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "window-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
+        with: { name: "window-${{ matrix.os }}", path: "*.png", if-no-files-found: ignore }
   mac-share:
     # Apple silicon only: Homebrew has no ready-made Samba for Intel and would spend the whole job compiling it.
     runs-on: macos-15
@@ -139,3 +158,21 @@ jobs:
           if ((& $app update | Out-String).Trim() -ne 'up to date') { throw 'Offered the same version again' }
           Start-Process $app; Start-Sleep 5
           if (@(Get-Process LanManager).Count -ne 1) { throw 'Expected exactly one running copy' }
+      - name: Start at sign-in
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\LanManager\LanManager.exe"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $command = (Get-ItemProperty $key).LanManager
+          if ($command -ne "`"$app`" background") { throw "Unexpected startup entry: $command" }
+          function Stop-App { Get-Process LanManager -ErrorAction Ignore | Stop-Process; Start-Sleep 1 }
+          Stop-App
+          Start-Process $app background; Start-Process $app background; Start-Sleep 8
+          $running = @(Get-Process LanManager)
+          if ($running.Count -ne 1) { throw 'Expected exactly one running copy' }
+          if ($running[0].MainWindowHandle -ne 0) { throw 'A background start must not show the window' }
+          Start-Process $app; Start-Sleep 4
+          $running = @(Get-Process LanManager)
+          if ($running.Count -ne 1 -or $running[0].MainWindowHandle -eq 0) { throw 'Starting again must show the window' }
+          Remove-ItemProperty $key LanManager; Stop-App
+          Start-Process $app; Start-Sleep 5
+          if ((Get-ItemProperty $key).PSObject.Properties['LanManager']) { throw 'Switched itself back on' }
